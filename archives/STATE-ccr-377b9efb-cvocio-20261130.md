@@ -26,7 +26,7 @@ Updated: 2026-11-30 -- Claude Code
 - Detail: live desktop run needs the owner's PC under the fusion-desktop lock: main(linked_folder_id=<scratch folder id>).
 
 ## Next Single Step
-- [NEXT] Run dev/fusion_smoke.py main(linked_folder_id=...) on desktop; then archive this file before merge.
+- [NEXT] Owner runs the desktop smoke: main(linked_folder_id=<Dan/Personal folder id>); if it passes, rev7 sr_place.py can call place() directly.
 
 ## Pointers
 - Backlog: BACKLOG.md
