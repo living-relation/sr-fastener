@@ -567,6 +567,20 @@ def landed(design, occ, want_m, tol=1e-3):
             and now.translation.asPoint().distanceTo(want_m.translation.asPoint()) < tol)
 
 
+def _put_back(design, occ, local_m, world_m):
+    """Return the part to where it was placed. A native occurrence in the active sub-component refuses transform2
+    once a joint has moved it ('transform overrides can only be set on Occurrence proxy from root component'), so
+    the root-context proxy takes the world matrix instead."""
+    try:
+        occ.transform2 = local_m
+        return
+    except Exception:
+        active = design.activeOccurrence
+        if active is None:
+            raise
+    occ.createForAssemblyContext(active).transform2 = world_m
+
+
 def _release_ground(occ):
     """Un-ground `occ` when Fusion grounded it to its parent; True if it did. Fusion grounds the first occurrence
     added to a component (isGroundToParent). A grounded part cannot take a rigid joint: the joint comes out
@@ -626,7 +640,7 @@ def _join(design, parent, occ, hole, world_m, local_m, notes, offset=0.0):
                 break
             joint.deleteMe()
             joint = None
-            occ.transform2 = local_m  # put it back before the next try
+            _put_back(design, occ, local_m, world_m)  # before the next try
             screw_edge = _seat_edge(occ, local_m, hole.radius, world_m)
             g1 = adsk.fusion.JointGeometry.createByCurve(screw_edge, key)
         if joint is None:
