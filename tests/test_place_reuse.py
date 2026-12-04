@@ -358,3 +358,145 @@ def test_join_in_direct_modeling_does_not_touch_the_ground(monkeypatch):
     assert notes == ['no joint: design is in direct modeling mode']
     assert occ.isGroundToParent is True
 
+
+# --- hole geometry in the active sub-component's frame (bug 2026-12-04: parts buried in the plate) ---
+
+class _Tok:
+    def __init__(self, token, assembly_context=None):
+        self.entityToken, self.assemblyContext = token, assembly_context
+
+
+class _Pt3:
+    """Point or vector: translation-aware transformBy for points, rotation-only for vectors (as in Fusion)."""
+
+    def __init__(self, v, is_point=True):
+        self.v, self.is_point = list(v), is_point
+
+    def copy(self):
+        return _Pt3(self.v, self.is_point)
+
+    def transformBy(self, m):
+        x, y, z = self.v
+        r = m.r
+        self.v = [r[i][0] * x + r[i][1] * y + r[i][2] * z + (r[i][3] if self.is_point else 0.0) for i in range(3)]
+
+    def vectorTo(self, o):
+        return _Pt3([b - a for a, b in zip(self.v, o.v)], False)
+
+    def scaleBy(self, k):
+        self.v = [a * k for a in self.v]
+
+    def translateBy(self, o):
+        self.v = [a + b for a, b in zip(self.v, o.v)]
+
+    def dotProduct(self, o):
+        return sum(a * b for a, b in zip(self.v, o.v))
+
+    def normalize(self):
+        n = sum(a * a for a in self.v) ** 0.5
+        self.v = [a / n for a in self.v]
+
+
+def _rot_x_90(tx=0.0, ty=0.0, tz=0.0):
+    """+90 deg about x: local z maps to world -y, local y to world +z."""
+    return _M([[1, 0, 0, tx], [0, 0, -1, ty], [0, 1, 0, tz], [0, 0, 0, 1]])
+
+
+def _frame_design(sub_m, root_tokens=('sub',)):
+    active = _Occ(sub_m)
+    return types.SimpleNamespace(
+        activeOccurrence=active,
+        rootComponent=types.SimpleNamespace(entityToken='root', occurrences=[_Tok(t) for t in root_tokens]))
+
+
+def _own_edge(owner_token):
+    return types.SimpleNamespace(assemblyContext=None, body=types.SimpleNamespace(parentComponent=_Tok(owner_token)))
+
+
+def test_frame_is_none_with_the_root_active():
+    design = _frame_design(_rot_x_90(2, 3, 1))
+    design.activeOccurrence = None
+    assert fp.frame_to_world(design, _own_edge('subcomp')) is None
+
+
+def test_frame_for_an_edge_on_the_active_components_own_body():
+    sub_m = _rot_x_90(2, 3, 1)
+    m = fp.frame_to_world(_frame_design(sub_m), _own_edge('subcomp'))
+    assert m is not None and m is not sub_m and m.r == sub_m.r  # a copy of the active transform
+
+
+def test_frame_for_an_edge_on_a_child_of_the_active_component():
+    child = types.SimpleNamespace(assemblyContext=_Tok('plate:1'), body=None)  # proxy relative to the sub
+    child.assemblyContext = _Tok('plate:1')
+    assert fp.frame_to_world(_frame_design(_rot_x_90(2, 3, 1)), child) is not None
+
+
+def test_frame_is_none_for_a_root_level_body_and_for_proxies_in_root_context():
+    design = _frame_design(_rot_x_90(2, 3, 1))
+    assert fp.frame_to_world(design, _own_edge('root')) is None
+    in_root = types.SimpleNamespace(assemblyContext=_Tok('sub'), body=None)  # proxy through the root-level sub
+    assert fp.frame_to_world(design, in_root) is None
+    nested = types.SimpleNamespace(assemblyContext=_Tok('plate:1', _Tok('sub')), body=None)  # path sub > plate
+    assert fp.frame_to_world(design, nested) is None
+
+
+def test_frame_falls_back_to_world_when_fusion_cannot_say():
+    class Boom:
+        @property
+        def activeOccurrence(self):
+            raise RuntimeError('no design')
+    assert fp.frame_to_world(Boom(), _own_edge('x')) is None
+
+
+def test_to_world_helpers_move_points_and_only_turn_vectors():
+    m = _rot_x_90(2, 3, 1)
+    p = fp._to_world_point(m, _Pt3([0, 0, 0.267]))
+    assert [round(a, 6) for a in p.v] == [2.0, 2.733, 1.0]
+    z = fp._to_world_vector(m, _Pt3([0, 0, 1], False))
+    assert [round(a, 6) for a in z.v] == [0.0, -1.0, 0.0]  # local +z (out of the plate) is world -y
+    assert fp._to_world_point(None, p) is p and fp._to_world_vector(None, z) is z
+
+
+def test_hole_along_keeps_the_frame():
+    m = _rot_x_90(2, 3, 1)
+    hole = fp.Hole('edge', _Pt3([2.0, 2.733, 1.0]), _Pt3([0, 1, 0], False), 0.17, None, m)
+    assert fp.Hole('e', None, None, 1, None).frame is None
+    along = fp._hole_along(hole, 0.5)
+    assert along.frame is m
+    assert [round(a, 6) for a in along.centre.v] == [2.0, 3.233, 1.0]  # 0.5 cm further along `into` (world +y)
+    assert [round(a, 6) for a in along.into.v] == [0.0, -1.0, 0.0]
+
+
+class _Geo:
+    def __init__(self, centre, normal, radius):
+        self.center, self.normal, self.radius = _Pt3(centre), _Pt3(normal, False), radius
+
+
+class _FarFace:
+    def __init__(self, normal):
+        self.geometry = types.SimpleNamespace(surfaceType='plane')
+        self.pointOnFace = _Pt3([0, 0, 0])
+        self.evaluator = types.SimpleNamespace(getNormalAtPoint=lambda pt: (True, _Pt3(normal, False)))
+
+
+class _FarEdge:
+    def __init__(self, centre, normal, radius, face_normal):
+        self.geometry = _Geo(centre, normal, radius)
+        self.faces = types.SimpleNamespace(count=1, item=lambda i: _FarFace(face_normal))
+
+
+def test_far_side_finds_the_exit_edge_in_a_rotated_subcomponent(monkeypatch):
+    """Plate in a sub-component turned 90 deg about x and moved to (2, 3, 1); edges are local to the sub."""
+    monkeypatch.setattr(fp.adsk.core, 'Circle3D', types.SimpleNamespace(cast=lambda g: g), raising=False)
+    monkeypatch.setattr(fp.adsk.core, 'SurfaceTypes', types.SimpleNamespace(PlaneSurfaceType='plane'), raising=False)
+    m = _rot_x_90(2, 3, 1)
+    near = _FarEdge([0, 0, 0.267], [0, 0, 1], 0.17, [0, 0, 1])
+    far = _FarEdge([0, 0, 0.0], [0, 0, -1], 0.17, [0, 0, -1])  # exit face looks along local -z
+    near.body = far.body = types.SimpleNamespace(edges=[near, far])
+    hole = fp.Hole(near, _Pt3([2.0, 2.733, 1.0]), _Pt3([0, 1, 0], False), 0.17, None, m)  # world: into = +y
+    out = fp.far_side(hole)
+    assert out is not None and out.edge is far
+    assert [round(a, 6) for a in out.centre.v] == [2.0, 3.0, 1.0]  # the far face, in world
+    assert [round(a, 6) for a in out.into.v] == [0.0, -1.0, 0.0]
+    assert out.frame is m
+    assert fp.far_side(fp.Hole(near, _Pt3([0, 0, 0.267]), _Pt3([0, 0, -1], False), 0.17, None)).centre.v == [0, 0, 0]  # no frame: unchanged

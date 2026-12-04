@@ -20,10 +20,12 @@ _TOL = 1e-4  # cm
 
 
 class Hole:
-    """centre (Point3D, world), into (unit Vector3D pointing into the material), radius (cm), thread (str|None)."""
+    """centre (Point3D, world), into (unit Vector3D pointing into the material), radius (cm), thread (str|None).
+    frame: Matrix3D taking the edge's own geometry to world, or None when the edge is already in world space."""
 
-    def __init__(self, edge, centre, into, radius, thread):
+    def __init__(self, edge, centre, into, radius, thread, frame=None):
         self.edge, self.centre, self.into, self.radius, self.thread = edge, centre, into, radius, thread
+        self.frame = frame
 
 
 def _hole_feature_thread(native, comp):
@@ -115,7 +117,54 @@ def measure_mount(edge):
     return sheet, nearest
 
 
-def read_hole(edge, flip=False):
+def _token(obj):
+    try:
+        return obj.entityToken
+    except Exception:
+        return None
+
+
+def frame_to_world(design, edge):
+    """Matrix taking `edge`'s geometry to world space, or None when it already is in world space.
+    Fusion reports an entity in the frame of the component that owns it: the root frame is world, but an edge
+    on the active sub-component's own body, or on a body of one of its children, is local to that sub-component.
+    Reading those as world put the parts in the wrong place and the wrong way round (bug 2026-12-04: screw head
+    and nut buried in the plate in a rotated sub-component)."""
+    try:
+        active = design.activeOccurrence
+        if active is None:
+            return None  # the root is active: everything is already world
+        ctx = edge.assemblyContext
+        if ctx is None:
+            owner = edge.body.parentComponent
+            in_root = _token(owner) == _token(design.rootComponent)
+        else:
+            while ctx.assemblyContext is not None:  # outermost occurrence of the proxy's path
+                ctx = ctx.assemblyContext
+            top = _token(ctx)
+            in_root = any(_token(o) == top for o in design.rootComponent.occurrences)
+        return None if in_root else active.transform2.copy()
+    except Exception:
+        return None
+
+
+def _to_world_point(m, p):
+    if m is None:
+        return p
+    out = p.copy()
+    out.transformBy(m)
+    return out
+
+
+def _to_world_vector(m, v):
+    if m is None:
+        return v
+    out = v.copy()
+    out.transformBy(m)
+    return out
+
+
+def read_hole(edge, flip=False, design=None):
     circle = adsk.core.Circle3D.cast(edge.geometry)
     if circle is None:
         arc = adsk.core.Arc3D.cast(edge.geometry)
@@ -145,7 +194,10 @@ def read_hole(edge, flip=False):
         into.scaleBy(-1)
     if flip:
         into.scaleBy(-1)
-    return Hole(edge, centre, into, radius, thread)
+    if design is None:
+        design = adsk.fusion.Design.cast(adsk.core.Application.get().activeProduct)
+    m = frame_to_world(design, edge)
+    return Hole(edge, _to_world_point(m, centre), _to_world_vector(m, into), radius, thread, m)
 
 
 def world_matrix(hole, offset=0.0):
@@ -591,11 +643,12 @@ def far_side(hole):
         c = adsk.core.Circle3D.cast(e.geometry)
         if c is None:
             continue
-        n = c.normal.copy()
+        n = _to_world_vector(hole.frame, c.normal).copy()
         n.normalize()
         if abs(n.dotProduct(axis)) < 0.999:
             continue
-        v = hole.centre.vectorTo(c.center)
+        centre = _to_world_point(hole.frame, c.center)
+        v = hole.centre.vectorTo(centre)
         along = v.dotProduct(axis)
         if along <= _TOL:
             continue
@@ -607,19 +660,19 @@ def far_side(hole):
             if f.geometry.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
                 continue
             ok, normal = f.evaluator.getNormalAtPoint(f.pointOnFace)
-            if ok and normal.dotProduct(axis) > 0.99:
+            if ok and _to_world_vector(hole.frame, normal).dotProduct(axis) > 0.99:
                 exit_face = True
         if not exit_face:
             continue
         key = (round(along, 5), c.radius)
         if best is None or key[0] > best[0][0] + 1e-5 or (abs(key[0] - best[0][0]) < 1e-5 and key[1] < best[0][1]):
-            best = (key, e, c)
+            best = (key, e, c, centre)
     if best is None:
         return None
-    _, e, c = best
+    _, e, c, centre = best
     into = axis.copy()
     into.scaleBy(-1)
-    return Hole(e, c.center, into, c.radius, hole.thread)
+    return Hole(e, centre, into, c.radius, hole.thread, hole.frame)
 
 
 def _finish_from_pn(pn):
@@ -733,7 +786,7 @@ def _hole_along(hole, distance_cm):
     centre.translateBy(step)
     into = hole.into.copy()
     into.scaleBy(-1)
-    return Hole(hole.edge, centre, into, hole.radius, hole.thread)
+    return Hole(hole.edge, centre, into, hole.radius, hole.thread, hole.frame)
 
 
 def _place_press(app, design, cat, main, rows, hole, thread, notes, occs):
@@ -774,7 +827,7 @@ def place_stack(app, design, cat, main, rows, edges, flip=False, thread=True):
     occs, notes = [], []
     del _PLACED[:]
     for edge in edges:
-        hole = read_hole(edge, flip)
+        hole = read_hole(edge, flip, design)
         if hole is None:
             notes.append('skipped a non-circular edge')
             continue
