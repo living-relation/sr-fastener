@@ -500,3 +500,115 @@ def test_far_side_finds_the_exit_edge_in_a_rotated_subcomponent(monkeypatch):
     assert [round(a, 6) for a in out.into.v] == [0.0, -1.0, 0.0]
     assert out.frame is m
     assert fp.far_side(fp.Hole(near, _Pt3([0, 0, 0.267]), _Pt3([0, 0, -1], False), 0.17, None)).centre.v == [0, 0, 0]  # no frame: unchanged
+
+
+# --- the solved pose lives on the root proxy, not the native occurrence (bug 2026-12-04) ---
+
+class _StaleOcc:
+    """Native occurrence in the active sub-component: transform2 keeps the placed pose; a joint shows only on
+    the proxy createForAssemblyContext(active) returns."""
+
+    def __init__(self, native, solved_world):
+        self.name = 'screw:1'
+        self.transform2 = native
+        self._solved = solved_world
+        self.asked = []
+        self.proxy = types.SimpleNamespace(transform2=solved_world)
+
+    def createForAssemblyContext(self, ctx):
+        self.asked.append(ctx)
+        return self.proxy
+
+
+def test_world_pose_reads_the_proxy_when_a_sub_component_is_active():
+    active = _Occ(_rot_x_90(2, 3, 1))
+    occ = _StaleOcc(_trans(0, 0, 0), _trans(5, 6, 7))
+    assert fp.world_pose(_Dz(active), occ) is occ.proxy.transform2
+    assert occ.asked == [active]
+
+
+def test_world_pose_is_the_plain_transform_at_the_root():
+    occ = _StaleOcc(_trans(1, 2, 3), _trans(5, 6, 7))
+    assert fp.world_pose(_Dz(None), occ) is occ.transform2
+    assert occ.asked == []
+
+
+def test_world_pose_falls_back_to_the_local_pose_taken_to_world():
+    design = _Dz(_Occ(_trans(10, 0, 0)))
+    out = fp.world_pose(design, _Occ(_trans(1, 2, 3)))  # no createForAssemblyContext on this one
+    assert out.translation.v == [11, 2, 3]
+
+
+def test_landed_rejects_a_joint_that_flipped_the_part_when_transform2_is_stale():
+    """The native transform2 still says 'right' (it is never updated), but the solved pose is head-down."""
+    design = _Dz(_Occ(_rot_x_90(2, 3, 1)))
+    want = _trans(2, 3, 1)
+    flipped = _StaleOcc(_trans(2, 3, 1), _trans(2, 3, 1, -1.0))
+    right = _StaleOcc(_trans(0, 0, 0), _trans(2, 3, 1))
+    assert not fp.landed(design, flipped, want)
+    assert fp.landed(design, right, want)
+
+
+def test_check_targets_notes_a_part_the_solved_pose_moved(monkeypatch):
+    design = _Dz(_Occ(_rot_x_90(2, 3, 1)))
+    want = _trans(2, 3, 1)
+    key = fp._matrix_key(want)
+    ok = _StaleOcc(_trans(9, 9, 9), want)
+    moved = _StaleOcc(_trans(2, 3, 1), _trans(2, 3, 1, -1.0))  # native stale, solved flipped
+    notes = []
+    fp.check_targets([(ok, key)], notes, design)
+    assert notes == []
+    fp.check_targets([(moved, key)], notes, design)
+    assert notes
+
+
+class _Proxy:
+    def __init__(self):
+        self.set_to = None
+
+    @property
+    def transform2(self):
+        return self.set_to
+
+    @transform2.setter
+    def transform2(self, m):
+        self.set_to = m
+
+
+class _JointMoved:
+    """Native occurrence that refuses transform2 once a joint moved it, as Fusion does in the active sub-component."""
+
+    def __init__(self):
+        self.proxy = _Proxy()
+
+    def __setattr__(self, name, value):
+        if name == 'transform2':
+            raise RuntimeError('3 : transform overrides can only be set on Occurrence proxy from root component')
+        object.__setattr__(self, name, value)
+
+    def createForAssemblyContext(self, ctx):
+        return self.proxy
+
+
+def test_put_back_uses_the_root_proxy_when_the_native_occurrence_refuses():
+    active = _Occ(_rot_x_90(2, 3, 1))
+    occ = _JointMoved()
+    world = _trans(2, 3, 1)
+    fp._put_back(_Dz(active), occ, _trans(0, 0, 0), world)
+    assert occ.proxy.set_to is world
+
+
+def test_put_back_sets_the_native_pose_when_it_is_allowed():
+    occ = _Occ(_trans(9, 9, 9))
+    local = _trans(1, 1, 1)
+    fp._put_back(_Dz(_Occ(_trans(0, 0, 0))), occ, local, _trans(2, 2, 2))
+    assert occ.transform2 is local
+
+
+def test_put_back_raises_at_the_root_when_the_part_refuses():
+    occ = _JointMoved()
+    try:
+        fp._put_back(_Dz(None), occ, _trans(0, 0, 0), _trans(0, 0, 0))
+    except RuntimeError:
+        return
+    raise AssertionError('should have raised')
