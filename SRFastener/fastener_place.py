@@ -541,12 +541,26 @@ def to_world(design, m):
     return out
 
 
+def world_pose(design, occ):
+    """Where the part really is, as a world matrix. With a sub-component active, the native occurrence keeps the
+    transform it was placed with: a joint moves it only as seen from the root, so transform2 stays stale and
+    reads 'landed' however the joint came out (bug 2026-12-04: screw head and far-side nut buried in the plate
+    with isFlipped False). The proxy in the root's context carries the solved pose."""
+    active = design.activeOccurrence
+    if active is None:
+        return occ.transform2
+    try:
+        return occ.createForAssemblyContext(active).transform2
+    except Exception:
+        return to_world(design, occ.transform2)
+
+
 def landed(design, occ, want_m, tol=1e-3):
     """True when the placed part sits where `want_m` (a WORLD matrix) says: seat point and +z. The part's own
     transform2 is local to the active component, so it is taken to world first. Comparing it raw against a
     world matrix picked the wrong joint flip whenever the sub-component was rotated (bug 2026-12-02: screws
     head-down and nuts on the wrong side in AOI Assembly, Prototype Fixture, DRG)."""
-    now = to_world(design, occ.transform2)
+    now = world_pose(design, occ)
     want_z = want_m.getAsCoordinateSystem()[3]
     now_z = now.getAsCoordinateSystem()[3]
     return (now_z.dotProduct(want_z) > 0.999
@@ -618,7 +632,7 @@ def _join(design, parent, occ, hole, world_m, local_m, notes, offset=0.0):
         if joint is None:
             notes.append('no joint: neither joint direction kept the screw in the hole')
             return None
-        got = to_world(design, occ.transform2).translation
+        got = world_pose(design, occ).translation
         if got.asPoint().distanceTo(world_m.translation.asPoint()) > 1e-3:
             notes.append('joint moved the screw off the hole centre; check it')
         return joint
@@ -739,7 +753,7 @@ def _place_one(app, design, cat, it, hole, off, thread, notes, join_hole=None, j
     occ, notes = make_component(app, design, parent, cat, it['fam'], it['row'], it.get('length'), it['finish'],
                                 local, thread and it['kind'] == 'screw', notes)
     join(design, parent, occ, join_hole or hole, wm, local, notes, off if join_off is None else join_off)
-    _PLACED.append((occ, _matrix_key(local)))
+    _PLACED.append((occ, _matrix_key(wm)))
     return occ
 
 
@@ -767,12 +781,13 @@ def off_target(target, now, tol=1e-3):
     return dist > tol or dot < 0.999
 
 
-def check_targets(placed, notes):
+def check_targets(placed, notes, design=None):
     """Note every placed part that a later step moved off its hole, so two parts never share a hole unnoticed.
-    placed: [(occurrence, target from _matrix_key)]."""
+    placed: [(occurrence, world target from _matrix_key)]; `design` reads each part's solved world pose."""
     for occ, target in placed:
         try:
-            if off_target(target, _matrix_key(occ.transform2)):
+            pose = world_pose(design, occ) if design is not None else occ.transform2
+            if off_target(target, _matrix_key(pose)):
                 notes.append('%s moved off its hole after placing; check it' % occ.name)
         except Exception:
             continue
@@ -855,7 +870,7 @@ def place_stack(app, design, cat, main, rows, edges, flip=False, thread=True):
                 for it in far:
                     occs.append(_place_one(app, design, cat, it, fh, off2, thread, notes))
                     off2 += _thickness(it)
-    check_targets(_PLACED, notes)
+    check_targets(_PLACED, notes, design)
     del _PLACED[:]
     return occs, notes
 
